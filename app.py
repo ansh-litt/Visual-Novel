@@ -12,6 +12,10 @@ from src.audio_service import speak
 from src.prompt import Prompts
 
 
+# =========================
+# INITIAL SETUP
+# =========================
+
 load_dotenv()
 
 APP_DIR = Path(__file__).parent
@@ -19,101 +23,198 @@ MEDIA_DIR = APP_DIR / "generated_media"
 MEDIA_DIR.mkdir(exist_ok=True)
 
 
+# =========================
+# GEMINI CLIENT
+# =========================
+
 @st.cache_resource
 def get_gemini_client():
     api_key = os.getenv("API_KEY")
+
     if not api_key:
-        st.error("`API_KEY` environment variable not set.")
+        st.error("API_KEY not found in .env")
         st.stop()
+
     return genai.Client(api_key=api_key)
 
 
+# =========================
+# SESSION STATE
+# =========================
+
 def init_session_state():
     defaults = {
-        "chat": None,
         "chat_history": [],
         "current_scene": None,
         "scene_number": 0,
-        "last_genre": None,
-        "last_art_style": None,
+        "last_genre": "",
+        "last_art_style": "",
     }
+
     for key, value in defaults.items():
         if key not in st.session_state:
             st.session_state[key] = value
 
 
 def reset_story():
-    st.session_state.chat = None
     st.session_state.chat_history = []
     st.session_state.current_scene = None
     st.session_state.scene_number = 0
 
 
+# =========================
+# JSON PARSER
+# =========================
+
 def clean_json_response(raw_text: str) -> str:
-    cleaned = raw_text.strip()
-    if cleaned.startswith("```"):
-        cleaned = cleaned.removeprefix("```json").removeprefix("```").strip()
-        cleaned = cleaned.removesuffix("```").strip()
+    raw_text = raw_text.strip()
 
-    start = cleaned.find("{")
-    end = cleaned.rfind("}")
+    if raw_text.startswith("```"):
+        raw_text = (
+            raw_text.replace("```json", "")
+            .replace("```", "")
+            .strip()
+        )
+
+    start = raw_text.find("{")
+    end = raw_text.rfind("}")
+
     if start == -1 or end == -1:
-        raise ValueError("Gemini did not return a JSON object.")
-    return cleaned[start : end + 1]
+        raise ValueError("No JSON found in Gemini response.")
+
+    return raw_text[start:end + 1]
 
 
-def parse_scene(raw_text: str) -> dict:
-    data = json.loads(clean_json_response(raw_text))
-    required_keys = {"story_text", "image_prompt", "options"}
-    missing_keys = required_keys - data.keys()
-    if missing_keys:
-        raise ValueError(f"Gemini JSON is missing: {', '.join(sorted(missing_keys))}")
+def parse_scene(raw_text: str):
 
-    if not isinstance(data["options"], list) or not 2 <= len(data["options"]) <= 3:
-        raise ValueError("Gemini must return 2 to 3 options.")
+    scene = json.loads(clean_json_response(raw_text))
 
-    data["options"] = [str(option).strip() for option in data["options"] if str(option).strip()]
-    return data
+    required = [
+        "story_text",
+        "image_prompt",
+        "options",
+    ]
+
+    for key in required:
+        if key not in scene:
+            raise ValueError(f"Missing key: {key}")
+
+    if not isinstance(scene["options"], list):
+        raise ValueError("Options must be a list.")
+
+    if len(scene["options"]) < 2:
+        raise ValueError("Need at least two choices.")
+
+    scene["options"] = [
+        str(choice).strip()
+        for choice in scene["options"]
+        if str(choice).strip()
+    ]
+
+    return scene
 
 
-def fetch_pollinations_image(image_prompt: str, scene_number: int) -> str | None:
+# =========================
+# IMAGE GENERATION
+# =========================
+
+def fetch_pollinations_image(
+    image_prompt: str,
+    scene_number: int,
+):
+
     try:
-        encoded_prompt = quote(image_prompt)
-        url = f"https://image.pollinations.ai/prompt/{encoded_prompt}?width=768&height=512&nologo=true"
-        response = requests.get(url, timeout=45)
+
+        encoded = quote(image_prompt)
+
+        url = (
+            f"https://image.pollinations.ai/prompt/"
+            f"{encoded}"
+            "?width=768"
+            "&height=512"
+            "&nologo=true"
+        )
+
+        response = requests.get(
+            url,
+            timeout=60,
+        )
+
         response.raise_for_status()
 
         image_path = MEDIA_DIR / f"scene_{scene_number}.png"
+
         image_path.write_bytes(response.content)
+
         return str(image_path)
+
     except Exception:
-        st.toast("Image server is busy, skipping visual...")
+
+        st.warning("Image generation failed.")
+
         return None
 
 
-def generate_audio(story_text: str, scene_number: int) -> str | None:
+# =========================
+# AUDIO
+# =========================
+
+def generate_audio(
+    story_text: str,
+    scene_number: int,
+):
+
     try:
-        return speak(story_text, str(MEDIA_DIR / f"scene_{scene_number}.mp3"))
+
+        return speak(
+            story_text,
+            str(
+                MEDIA_DIR /
+                f"scene_{scene_number}.mp3"
+            ),
+        )
+
     except Exception:
-        st.toast("Narration service is busy, skipping audio...")
+
         return None
+    
+# =========================
+# STORY CONTEXT
+# =========================
 
+def build_story_context():
 
-def build_story_context() -> str:
     if not st.session_state.chat_history:
-        return ""
+        return "This is the beginning of the story."
 
-    lines = []
-    for item in st.session_state.chat_history[-4:]:
-        lines.append(f"Player chose: {item['choice']}")
-        lines.append(f"Scene: {item['story_text']}")
-    return "\n".join(lines)
+    history = []
+
+    for item in st.session_state.chat_history[-5:]:
+
+        history.append(
+            f"""
+Player Choice:
+{item["choice"]}
+
+Scene:
+{item["story_text"]}
+"""
+        )
+
+    return "\n".join(history)
 
 
-def generate_scene(player_action: str, story_genre: str, art_style: str):
+# =========================
+# GENERATE STORY
+# =========================
+
+def generate_scene(
+    player_action: str,
+    story_genre: str,
+    art_style: str,
+):
+
     client = get_gemini_client()
-    if st.session_state.chat is None:
-        st.session_state.chat = client.chats.create(model="gemini-2.5-flash")
 
     prompt = Prompts.prompt(
         user_story=player_action,
@@ -122,18 +223,51 @@ def generate_scene(player_action: str, story_genre: str, art_style: str):
         previous_story=build_story_context(),
     )
 
-    try:
-        response = st.session_state.chat.send_message(prompt)
-        scene = parse_scene(response.text)
-    except Exception as exc:
-        st.error(f"Gemini could not create a valid story scene: {exc}")
-        return
+    with st.spinner("Generating next scene..."):
+
+        try:
+
+            response = client.models.generate_content(
+                model="gemini-2.5-flash",
+                contents=prompt,
+            )
+
+            if response is None:
+                st.error("Gemini returned no response.")
+                return
+
+            if not getattr(response, "text", None):
+                st.error("Gemini returned an empty response.")
+                return
+
+            st.subheader("Gemini Raw Response")
+            st.code(response.text)
+
+            scene = parse_scene(response.text)
+
+        except Exception as e:
+
+            st.exception(e)
+            return
+
+    # -------------------------
+    # Scene Number
+    # -------------------------
 
     st.session_state.scene_number += 1
-    scene["image_path"] = fetch_pollinations_image(scene["image_prompt"], st.session_state.scene_number)
-    scene["audio_path"] = generate_audio(scene["story_text"], st.session_state.scene_number)
+
+    scene["image_path"] = fetch_pollinations_image(
+        scene["image_prompt"],
+        st.session_state.scene_number,
+    )
+
+    scene["audio_path"] = generate_audio(
+        scene["story_text"],
+        st.session_state.scene_number,
+    )
 
     st.session_state.current_scene = scene
+
     st.session_state.chat_history.append(
         {
             "choice": player_action,
@@ -143,69 +277,206 @@ def generate_scene(player_action: str, story_genre: str, art_style: str):
     )
 
 
-st.set_page_config(page_title="Kahani Sunoge?", layout="wide")
+# =========================
+# PAGE CONFIG
+# =========================
+
+st.set_page_config(
+    page_title=" StoryVerse AI",
+    page_icon="📖",
+    layout="wide",
+)
+
 init_session_state()
 
-st.title("Kahani Sunoge?")
-st.caption("A JSON-powered visual novel with dynamic choices, generated visuals, and narration.")
+st.title(" StoryVerse AI")
+st.caption(
+    "Create your own adventure with AI."
+)
+
+
+# =========================
+# SIDEBAR
+# =========================
 
 with st.sidebar:
-    st.title("Story Settings")
-    st.divider()
+
+    st.header("⚙ Story Settings")
+
     story_genre = st.selectbox(
-        "Story Genre",
-        ["Fantasy", "Horror", "Romantic", "Mystery", "Sci-Fi", "Thriller"],
+        "Genre",
+        [
+            "Fantasy",
+            "Horror",
+            "Romantic",
+            "Mystery",
+            "Sci-Fi",
+            "Thriller",
+        ],
     )
+
     art_style = st.selectbox(
         "Art Style",
-        ["Manga", "American Comic", "Watercolor", "Cinematic Realism", "Kids Storybook"],
+        [
+            "Anime",
+            "Manga",
+            "Watercolor",
+            "Cinematic",
+            "Kids Storybook",
+        ],
     )
-    st.divider()
-    if st.button("Reset Story", use_container_width=True):
+
+    if st.button(
+        "🔄 Reset Story",
+        use_container_width=True,
+    ):
         reset_story()
         st.rerun()
 
-if st.session_state.last_genre != story_genre or st.session_state.last_art_style != art_style:
+
+# =========================
+# RESET IF SETTINGS CHANGE
+# =========================
+
+if (
+    story_genre != st.session_state.last_genre
+    or
+    art_style != st.session_state.last_art_style
+):
+
     st.session_state.last_genre = story_genre
     st.session_state.last_art_style = art_style
+
     reset_story()
 
+# =========================
+# START SCREEN
+# =========================
+
 if st.session_state.current_scene is None:
+
     initial_story = st.text_area(
-        "Start your story:",
-        height=150,
-        placeholder="Example: A young warrior finds a glowing map under the floorboards...",
+        "Start your story",
+        height=180,
+        placeholder="Example: A young explorer discovers an ancient glowing map hidden beneath an old temple...",
     )
-    if st.button("Generate Story", type="primary"):
+
+    if st.button(
+        "🚀 Generate Story",
+        type="primary",
+        use_container_width=True,
+    ):
+
         if not initial_story.strip():
-            st.warning("Write an opening story line first.")
+
+            st.warning("Please enter a story prompt.")
+
         else:
-            generate_scene(initial_story, story_genre, art_style)
+
+            generate_scene(
+                initial_story,
+                story_genre,
+                art_style,
+            )
+
             st.rerun()
+
+
+# =========================
+# SHOW CURRENT SCENE
+# =========================
+
 else:
+
     scene = st.session_state.current_scene
-    image_col, story_col = st.columns([1.15, 1])
 
-    with image_col:
+    col1, col2 = st.columns([1.2, 1])
+
+    with col1:
+
         if scene.get("image_path"):
-            st.image(scene["image_path"], use_container_width=True)
-        else:
-            st.info("Visual skipped for this scene.")
 
-    with story_col:
-        st.markdown(f"### Scene {st.session_state.scene_number}")
+            st.image(
+                scene["image_path"],
+                use_container_width=True,
+            )
+
+        else:
+
+            st.info("Image not available.")
+
+    with col2:
+
+        st.subheader(
+            f"Scene {st.session_state.scene_number}"
+        )
+
         st.write(scene["story_text"])
+
         if scene.get("audio_path"):
-            st.audio(scene["audio_path"], format="audio/mp3")
+
+            st.audio(
+                scene["audio_path"],
+                format="audio/mp3",
+            )
 
     st.divider()
-    st.subheader("What happens next?")
-    for index, option in enumerate(scene["options"]):
-        if st.button(option, key=f"option_{st.session_state.scene_number}_{index}", use_container_width=True):
-            generate_scene(option, story_genre, art_style)
+
+    st.subheader("Choose your next action")
+
+    for i, option in enumerate(scene["options"]):
+
+        if st.button(
+            option,
+            key=f"choice_{st.session_state.scene_number}_{i}",
+            use_container_width=True,
+        ):
+
+            generate_scene(
+                option,
+                story_genre,
+                art_style,
+            )
+
             st.rerun()
 
-    with st.expander("Story log"):
-        for index, item in enumerate(st.session_state.chat_history, start=1):
-            st.markdown(f"**{index}. Choice:** {item['choice']}")
+
+# =========================
+# STORY HISTORY
+# =========================
+
+with st.expander("📜 Story History"):
+
+    if not st.session_state.chat_history:
+
+        st.write("No story generated yet.")
+
+    else:
+
+        for index, item in enumerate(
+            st.session_state.chat_history,
+            start=1,
+        ):
+
+            st.markdown(
+                f"### Scene {index}"
+            )
+
+            st.markdown(
+                f"**Choice:** {item['choice']}"
+            )
+
             st.write(item["story_text"])
+
+            st.divider()
+
+
+# =========================
+# FOOTER
+# =========================
+
+st.markdown("---")
+
+st.caption(
+    "Built with ❤️ using Streamlit • Gemini • Pollinations AI • gTTS"
+)
